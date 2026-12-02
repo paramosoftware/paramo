@@ -121,7 +121,12 @@ public function preencher($pa_filtro_listagem, $pa_parametros_campo)
             $vn_numero_maximo_itens = $pa_parametros_campo["numero_maximo_itens"];
         }
 
+        $va_itens_prefixo = $this->ler_itens_iniciados_pelo_termo($vo_objeto, $va_filtro, $pa_filtro_listagem, $vs_visualizacao, $vn_numero_maximo_itens);
+
         $va_itens = $vo_objeto->ler_lista($va_filtro, $vs_visualizacao, $vn_primeiro_registro, $vn_numero_maximo_itens);
+
+        if (count($va_itens_prefixo))
+            $va_itens = $this->mesclar_itens_prefixo($va_itens_prefixo, $va_itens);
 
         foreach($va_itens as $va_item)
         {
@@ -236,6 +241,108 @@ public function adicionar_item($ps_key, $ps_valor)
         $this->itens = array();
 
     $this->itens[$ps_key] = $ps_valor;
+}
+
+// Em uma lista de sugestões, os itens cujo valor começa pelo termo buscado têm
+// prioridade sobre os demais. Sem isso, quando existe grande quantidade de
+// correspondências parciais (ex.: "São Paulo" no nome de todos os municípios
+// paulistas), o item procurado pode ficar fora do limite de itens exibidos.
+private function ler_itens_iniciados_pelo_termo($po_objeto, $pa_filtro, $pa_filtro_listagem, $ps_visualizacao, $pn_numero_maximo_itens)
+{
+    if (!$pn_numero_maximo_itens)
+        return array();
+
+    $vs_termo = $pa_filtro_listagem["termo"] ?? "";
+    $vs_termo = is_string($vs_termo) ? trim($vs_termo) : "";
+    $vs_termo_normalizado = function_exists("mb_strtolower") ? mb_strtolower($vs_termo, "UTF-8") : strtolower($vs_termo);
+
+    if ($vs_termo === "")
+        return array();
+
+    // Termos compostos por hierarquia (">") ou por lote (";") têm tratamento
+    // próprio na montagem da lista e não seguem a busca por prefixo.
+    if ((strpos($vs_termo, ">") !== false) || (strpos($vs_termo, ";") !== false))
+        return array();
+
+    $va_filtro_prefixo = $pa_filtro;
+    $vb_termo_localizado = false;
+    $vs_atributo_termo = "";
+
+    foreach ($va_filtro_prefixo as $vs_atributo => $va_valor_filtro)
+    {
+        if (is_array($va_valor_filtro) && (count($va_valor_filtro) > 1) &&
+            ($va_valor_filtro[1] === "LIKE") && ($va_valor_filtro[0] === $vs_termo))
+        {
+            $va_filtro_prefixo[$vs_atributo] = [$va_valor_filtro[0], "LIKERIGHT"];
+            $vb_termo_localizado = true;
+            $vs_atributo_termo = $vs_atributo;
+            break;
+        }
+    }
+
+    if (!$vb_termo_localizado)
+        return array();
+
+    $va_itens = $po_objeto->ler_lista($va_filtro_prefixo, $ps_visualizacao, 1, $pn_numero_maximo_itens);
+
+    // Dentro os itens iniciados pelo termo, o que casa exatamente com o termo
+    // vem primeiro e depois o que começa pela expressão completa digitada
+    // (ex.: "São Paulo" antes de "São Bernardo").
+    usort($va_itens, function ($va_item_a, $va_item_b) use ($vs_atributo_termo, $vs_termo_normalizado)
+    {
+        $vn_prioridade_a = $this->get_prioridade_prefixo($va_item_a, $vs_atributo_termo, $vs_termo_normalizado);
+        $vn_prioridade_b = $this->get_prioridade_prefixo($va_item_b, $vs_atributo_termo, $vs_termo_normalizado);
+
+        return $vn_prioridade_a <=> $vn_prioridade_b;
+    });
+
+    // Os itens iniciados pelo termo não podem ocupar toda a lista, mas também
+    // não podem excluir as correspondências parciais que já apareciam antes.
+    // Por isso, apenas metade do limite é usada como prefixo e todos os itens
+    // da busca original continuam sendo exibidos depois deles.
+    $vn_maximo_itens_prefixo = max(1, intdiv($pn_numero_maximo_itens, 2));
+
+    return array_slice($va_itens, 0, $vn_maximo_itens_prefixo);
+}
+
+private function get_prioridade_prefixo($pa_item, $ps_atributo, $ps_termo_normalizado)
+{
+    if (!isset($pa_item[$ps_atributo]) || !is_string($pa_item[$ps_atributo]))
+        return 2;
+
+    $vs_valor_normalizado = function_exists("mb_strtolower") ? mb_strtolower($pa_item[$ps_atributo], "UTF-8") : strtolower($pa_item[$ps_atributo]);
+
+    if ($vs_valor_normalizado === $ps_termo_normalizado)
+        return 0;
+
+    if (strpos($vs_valor_normalizado, $ps_termo_normalizado) === 0)
+        return 1;
+
+    return 2;
+}
+
+private function mesclar_itens_prefixo($pa_itens_prefixo, $pa_itens)
+{
+    $va_itens = $pa_itens_prefixo;
+    $va_itens_serializados = array();
+
+    foreach ($pa_itens_prefixo as $va_item)
+        $va_itens_serializados[] = serialize($va_item);
+
+    // As correspondências parciais são mantidas integralmente para que nenhum
+    // item que já era exibido antes deixe de aparecer por causa dos prefixos.
+    foreach ($pa_itens as $va_item)
+    {
+        $vs_item_serializado = serialize($va_item);
+
+        if (in_array($vs_item_serializado, $va_itens_serializados, true))
+            continue;
+
+        $va_itens[] = $va_item;
+        $va_itens_serializados[] = $vs_item_serializado;
+    }
+
+    return $va_itens;
 }
 
 public function build(&$pa_valores_form=null, $pa_parametros_campo=array())
